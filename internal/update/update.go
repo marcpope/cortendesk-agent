@@ -105,7 +105,17 @@ func (u *Updater) Run(ctx context.Context, raw json.RawMessage, out *commands.Ou
 	tctx, cancel := context.WithTimeout(ctx, trialTimeout)
 	got, err := trial(tctx, next, u.ConfigPath)
 	cancel()
-	if want := "trial ok " + p.Version; err != nil || !strings.Contains(got, want) {
+	// Diagnostics share the trial's output. Only a complete success line
+	// counts: e.g. 0.2.10 must not satisfy a request for 0.2.1.
+	want := "trial ok " + p.Version
+	matched := false
+	for line := range strings.Lines(got) {
+		if line == want || line == want+"\n" || line == want+"\r\n" {
+			matched = true
+			break
+		}
+	}
+	if err != nil || !matched {
 		out.Printf("%s", strings.TrimSpace(got))
 		if err == nil {
 			err = errors.New("unexpected output")

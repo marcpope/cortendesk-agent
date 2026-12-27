@@ -219,6 +219,53 @@ func TestUpdateRefusesBadInput(t *testing.T) {
 	}
 }
 
+// Diagnostics may surround the success line, but must not be mistaken for it.
+func TestTrialRequiresExactVersion(t *testing.T) {
+	exitErr := errors.New("exit status 2")
+	for _, tc := range []struct {
+		name    string
+		output  string
+		exitErr error
+		accept  bool
+	}{
+		{"CRLF with diagnostics", "starting\r\ntrial ok 0.2.1\r\nfinished\r\n", nil, true},
+		{"no final newline", "starting\ntrial ok 0.2.1", nil, true},
+		{"version prefix", "trial ok 0.2.10\n", nil, false},
+		{"diagnostic only", "expected trial ok 0.2.1\n", nil, false},
+		{"trailing text", "trial ok 0.2.1 failed\n", nil, false},
+		{"leading space", " trial ok 0.2.1\n", nil, false},
+		{"trailing space", "trial ok 0.2.1 \r\n", nil, false},
+		{"failed exit", "trial ok 0.2.1\n", exitErr, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			r.trial = func(string) (string, error) { return tc.output, tc.exitErr }
+			err, _ := r.run(r.updater("0.1.0"), r.publish("0.2.1", "NEW 0.2.1"))
+			if tc.accept {
+				if !errors.Is(err, commands.ErrResultLater) || r.restarts != 1 || r.read(r.bin) != "NEW 0.2.1" {
+					t.Fatalf("expected install, got err %v, restarts %d, bin %q", err, r.restarts, r.read(r.bin))
+				}
+				return
+			}
+			if tc.exitErr != nil {
+				if !errors.Is(err, tc.exitErr) {
+					t.Errorf("expected trial exit error, got %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "unexpected output") {
+				t.Errorf("expected unexpected output, got %v", err)
+			}
+			if r.read(r.bin) != "OLD" || r.restarts != 0 {
+				t.Error("failed trial replaced the binary or restarted")
+			}
+			for _, path := range []string{sibling(r.bin, "new"), sibling(r.bin, "prev"), recordPath(r.dir)} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("expected no %s after failed trial, got %v", filepath.Base(path), err)
+				}
+			}
+		})
+	}
+}
+
 func TestTrialFailureChangesNothing(t *testing.T) {
 	r := newRig(t)
 	err, out := r.run(r.updater("0.1.0"), r.publish("0.2.0", "garbage"))
