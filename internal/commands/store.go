@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -73,9 +74,13 @@ func (s *Store) MarkSeen(id string) bool {
 func (s *Store) AddPending(id string, r api.CommandResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.addPendingLocked(id, r)
+	s.save()
+}
+
+func (s *Store) addPendingLocked(id string, r api.CommandResult) {
 	s.d.Pending = slices.DeleteFunc(s.d.Pending, func(p Pending) bool { return p.ID == id })
 	s.d.Pending = append(s.d.Pending, Pending{ID: id, Result: r})
-	s.save()
 }
 
 func (s *Store) Pending() []Pending {
@@ -95,11 +100,27 @@ func (s *Store) RemovePending(id string) {
 func (s *Store) MarkBad(version string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markBadLocked(version)
+	s.save()
+}
+
+func (s *Store) markBadLocked(version string) {
 	if s.d.Bad == nil {
 		s.d.Bad = map[string]time.Time{}
 	}
 	s.d.Bad[version] = s.Now()
-	s.save()
+}
+
+// RecordUpdateFailure saves the refusal and optional command result together.
+// On error both remain in memory; the caller must retain the restart record.
+func (s *Store) RecordUpdateFailure(version, id, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.markBadLocked(version)
+	if id != "" {
+		s.addPendingLocked(id, api.CommandResult{Status: api.StatusFailed, Error: reason})
+	}
+	return s.writeLocked(true)
 }
 
 // IsBad reports whether version failed to update within the last day.
@@ -114,26 +135,38 @@ func (s *Store) save() {
 	if s.path == "" {
 		return
 	}
+	if err := s.writeLocked(false); err != nil {
+		s.log.Warn("could not save commands.json", "err", err)
+	}
+}
+
+func (s *Store) writeLocked(syncFile bool) error {
+	if s.path == "" {
+		return errors.New("cannot persist commands in a memory-only store")
+	}
 	b, err := json.MarshalIndent(s.d, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".tmp-*")
 	if err != nil {
-		s.log.Warn("could not save commands.json", "err", err)
-		return
+		return err
 	}
 	name := tmp.Name()
-	_ = tmp.Chmod(0o600)
-	_, werr := tmp.Write(append(b, '\n'))
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil {
-		os.Remove(name)
-		s.log.Warn("could not save commands.json", "err", werr)
-		return
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(append(b, '\n'))
 	}
-	if err := os.Rename(name, s.path); err != nil {
-		os.Remove(name)
-		s.log.Warn("could not save commands.json", "err", err)
+	if err == nil && syncFile {
+		err = tmp.Sync()
 	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(name, s.path)
+	}
+	if err != nil {
+		_ = os.Remove(name)
+	}
+	return err
 }

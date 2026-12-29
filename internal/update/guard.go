@@ -107,17 +107,18 @@ func (g *Guard) Start() bool {
 		g.fail(rec, rec.To+" never started; still running "+rec.From)
 	default:
 		g.Log.Info("ignoring a stale update.json", "from", rec.From, "to", rec.To, "running", g.Current)
+		g.clear()
 	}
-	g.clear()
 	return false
 }
 
 // fail reports the update command as failed and refuses that version.
 func (g *Guard) fail(rec record, reason string) {
-	g.Store.MarkBad(rec.To)
-	if rec.CommandID != "" {
-		g.Store.AddPending(rec.CommandID, api.CommandResult{Status: api.StatusFailed, Error: reason})
+	if err := g.Store.RecordUpdateFailure(rec.To, rec.CommandID, reason); err != nil {
+		g.Log.Warn("could not save update failure; keeping update.json for retry", "err", err)
+		return
 	}
+	g.clear()
 }
 
 func (g *Guard) clear() {
