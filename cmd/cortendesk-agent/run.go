@@ -80,9 +80,11 @@ func cmdRun(args []string) error {
 	col := collect.New()
 	if !cfg.DisableCommands {
 		maps.Copy(handlers, commands.Builtin(&commands.RustDesk{WorkDir: p.Downloads}))
-		if spec, ok := handlers[api.CmdRustDeskUpgrade]; ok {
-			spec.After = col.ForgetRustDesk
-			handlers[api.CmdRustDeskUpgrade] = spec
+		for _, kind := range []string{api.CmdRustDeskUpgrade, api.CmdRustDeskInstall} {
+			if spec, ok := handlers[kind]; ok {
+				spec.After = col.ForgetRustDesk
+				handlers[kind] = spec
+			}
 		}
 	}
 	runner := &agent.Runner{

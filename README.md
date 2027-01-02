@@ -39,18 +39,35 @@ traffic over http is not encrypted, so use it only on a network you trust.
 
 ## Commands from the console
 
-The agent runs a short, fixed list of commands, and nothing else: no
-scripts, no shell. The console only queues them when an administrator has
-allowed remote commands.
+The agent runs a short, fixed list of commands. The console cannot submit
+scripts or run an arbitrary shell command. It only queues commands when an
+administrator has allowed remote commands.
 
 | Command | What it does |
 |---|---|
 | `rustdesk.upgrade` | Installs an official RustDesk release. The agent builds the GitHub download URL itself and checks the sha256 before the installer runs. |
+| `rustdesk.install` | Windows-only prototype for a fresh RustDesk 1.5.5 or newer install. Attempts to set the ID server, relay and public key and checks CLI readback; it does not verify live configuration. |
 | `os.update` | Installs pending OS updates, and reboots afterwards if asked and needed. |
 | `reboot` | Schedules a reboot with an optional message. |
 | `agent.update` | Updates the agent itself. |
 
 Install with `--no-commands` to refuse everything except agent updates.
+
+**Configured-install acceptance gate:** Off by default. Enable it only on a
+disposable Windows test endpoint by setting `CORTENDESK_RUSTDESK_CONFIGURED_INSTALL=1`
+in the agent process environment, separately from the opt-in on the console.
+Do not enable it on an operational endpoint. The RustDesk CLI implements an
+option update by reading and replacing its option map; concurrent changes in
+RustDesk, including approval settings, can be lost. Do not change settings
+concurrently during the pilot. Matching CLI readback can come from a local cache even
+when Windows reports the service running. The agent reports live setup as
+unverified (not a successful command), and leaves the installed client in
+place. Before relying on it, verify the Network settings on a Windows test
+device and observe a fresh registration of that device on the intended ID
+server, then confirm both after a reboot. A matching local setting, a device
+ID, or an old server record is not evidence of live registration. If a relay
+is configured, verify routing through it separately. Do not rerun configured
+install to repair a client already installed; inspect the client directly.
 
 ## Updates
 

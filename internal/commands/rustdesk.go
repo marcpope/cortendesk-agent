@@ -15,6 +15,7 @@ import (
 
 	"github.com/marcpope/cortendesk-agent/internal/download"
 	"github.com/marcpope/cortendesk-agent/internal/identity"
+	"github.com/marcpope/cortendesk-agent/internal/semver"
 )
 
 // RustDeskReleases is where installers come from. The agent builds the
@@ -57,6 +58,9 @@ type RustDesk struct {
 	Install func(ctx context.Context, path, asset string, out *Output) error
 	// Poll is how often the version is re-read after installing.
 	Poll time.Duration
+	// These boundaries are replaced together by the configured-install tests.
+	checkFresh func() error
+	setServer  func(context.Context, rustdeskServer) error
 }
 
 func (rd *RustDesk) defaults() {
@@ -85,6 +89,52 @@ func (rd *RustDesk) Upgrade(ctx context.Context, params json.RawMessage, out *Ou
 	if err := decode(params, &p); err != nil {
 		return err
 	}
+	return rd.installVersion(ctx, p, out, nil)
+}
+
+// InstallConfigured is a Windows prototype. Keep the result unverified until
+// there is evidence that the running host registered with the intended server.
+func (rd *RustDesk) InstallConfigured(ctx context.Context, params json.RawMessage, out *Output) error {
+	if !rustdeskPilotEnabled() {
+		return errors.New("configured RustDesk install is not enabled for this pilot")
+	}
+	var p struct {
+		rustdeskParams
+		Server rustdeskServer `json:"server"`
+	}
+	if err := decode(params, &p); err != nil {
+		return err
+	}
+	if err := p.Server.validate(); err != nil {
+		return err
+	}
+	if !rdVersionRe.MatchString(p.Version) || semver.Compare(p.Version, "1.5.5") < 0 {
+		return errors.New("configured install requires RustDesk 1.5.5 or newer")
+	}
+	rd.defaults()
+	if rd.checkFresh == nil || rd.setServer == nil {
+		if runtime.GOOS != "windows" {
+			return errors.New("configured RustDesk install is only supported on Windows")
+		}
+		rd.checkFresh, rd.setServer = platformRustDeskConfig()
+	}
+	if err := rd.installVersion(ctx, p.rustdeskParams, out, rd.checkFresh); err != nil {
+		return err
+	}
+	if err := rd.setServer(ctx, p.Server); err != nil {
+		return fmt.Errorf("RustDesk was installed, but server setup was not verified: %w; check the Network settings on the device", err)
+	}
+	// A matching --option readback may come from disk rather than the host,
+	// even while the Windows Service Control Manager reports Running.
+	out.Printf("RustDesk CLI readback matched the requested network settings; this does not verify the running host.")
+	return errors.New("RustDesk live setup was not verified; check Network settings on the device and confirm a fresh registration on the intended ID server before relying on it")
+}
+
+func rustdeskPilotEnabled() bool {
+	return os.Getenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL") == "1"
+}
+
+func (rd *RustDesk) installVersion(ctx context.Context, p rustdeskParams, out *Output, fresh func() error) error {
 	if !rdVersionRe.MatchString(p.Version) {
 		return fmt.Errorf("bad version %q", truncate(p.Version, 32))
 	}
@@ -110,6 +160,14 @@ func (rd *RustDesk) Upgrade(ctx context.Context, params json.RawMessage, out *Ou
 	}
 
 	before := rd.Version(ctx)
+	if fresh != nil {
+		if before != "" {
+			return errors.New("RustDesk is already installed; existing network settings were not changed")
+		}
+		if err := fresh(); err != nil {
+			return err
+		}
+	}
 	if before == p.Version {
 		out.Printf("RustDesk %s is already installed.", p.Version)
 		return nil
@@ -130,6 +188,11 @@ func (rd *RustDesk) Upgrade(ctx context.Context, params json.RawMessage, out *Ou
 		return fmt.Errorf("download: %w", err)
 	}
 	out.Printf("sha256 %s verified.", sum)
+	if fresh != nil {
+		if err := fresh(); err != nil {
+			return err
+		}
+	}
 
 	if before == "" {
 		out.Printf("Installing RustDesk %s.", p.Version)

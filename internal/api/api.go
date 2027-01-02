@@ -144,6 +144,7 @@ type ReportResponse struct {
 // Command types. The agent runs these and nothing else.
 const (
 	CmdRustDeskUpgrade = "rustdesk.upgrade"
+	CmdRustDeskInstall = "rustdesk.install"
 	CmdOSUpdate        = "os.update"
 	CmdReboot          = "reboot"
 	CmdAgentUpdate     = "agent.update"

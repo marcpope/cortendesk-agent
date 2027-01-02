@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -290,6 +291,199 @@ func TestRustDeskVersionMustReadBack(t *testing.T) {
 	err := g.rd.Upgrade(ctx, json.RawMessage(`{"version":"1.5.1","assets":[{"name":"rustdesk-1.5.1-x86_64.exe","sha256":"`+sum+`"}]}`), &Output{})
 	if err == nil {
 		t.Fatal("succeeded without the version changing")
+	}
+}
+
+func TestConfiguredRustDeskInstallRequiresLocalPilotOptIn(t *testing.T) {
+	t.Setenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL", "")
+	g := newRustDeskRig(t)
+	p := json.RawMessage(`{"version":"1.5.5","assets":[],"server":{"id_server":"support.example.test","public_key":"UFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFA="}}`)
+	if err := g.rd.InstallConfigured(context.Background(), p, &Output{}); err == nil || !strings.Contains(err.Error(), "not enabled for this pilot") {
+		t.Fatalf("disabled configured install was not rejected at its entry point: %v", err)
+	}
+	if _, ok := Builtin(g.rd)[api.CmdRustDeskInstall]; ok {
+		t.Fatal("disabled configured install was advertised")
+	}
+	if len(g.installs) != 0 {
+		t.Fatal("installer ran without local opt-in")
+	}
+}
+
+func TestConfiguredRustDeskInstallRejectsInvalidServer(t *testing.T) {
+	t.Setenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL", "1")
+	g := newRustDeskRig(t)
+	p := json.RawMessage(`{"version":"1.5.5","assets":[],"server":{"id_server":"support.example.test","public_key":"not-a-public-key"}}`)
+	if err := g.rd.InstallConfigured(context.Background(), p, &Output{}); err == nil || !strings.Contains(err.Error(), "public key") {
+		t.Fatalf("invalid profile was not rejected: %v", err)
+	}
+	if len(g.installs) != 0 {
+		t.Fatal("installer ran with an invalid server profile")
+	}
+}
+
+func TestConfiguredRustDeskInstallChecksNetworkOptions(t *testing.T) {
+	t.Setenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL", "1")
+	for _, mode := range []string{"fresh", "installed", "present-without-version", "wrong-hash", "silent-noop", "no-blank-readback", "extra-blank-readback"} {
+		t.Run(mode, func(t *testing.T) {
+			g := newRustDeskRig(t)
+			if mode != "installed" {
+				g.installed = ""
+			}
+			g.rd.checkFresh = func() error {
+				if mode == "present-without-version" {
+					return errors.New("presence check found an installation")
+				}
+				return nil
+			}
+			const asset = "rustdesk-1.5.5-x86_64.exe"
+			sum := g.serve("1.5.5", asset, "EXE")
+			if mode == "wrong-hash" {
+				sum = strings.Repeat("0", 64)
+			}
+			const id = "support.example.test:21116"
+			const key = "UFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFA="
+			options := map[string]string{}
+			g.rd.setServer = func(ctx context.Context, p rustdeskServer) error {
+				if g.installed != "1.5.5" || len(g.installs) != 1 {
+					t.Fatal("configuration attempted before verified installation")
+				}
+				return applyRustDeskServer(ctx, p, func(_ context.Context, args ...string) ([]byte, error) {
+					if args[0] != "--option" {
+						t.Fatalf("unknown RustDesk command: %v", args)
+					}
+					if len(args) == 3 {
+						if mode != "silent-noop" {
+							options[args[1]] = args[2]
+						}
+						return nil, nil
+					}
+					if mode == "no-blank-readback" && args[1] == "relay-server" {
+						return nil, nil
+					}
+					if mode == "extra-blank-readback" && args[1] == "relay-server" {
+						return []byte("\r\n\r\n"), nil
+					}
+					return []byte(options[args[1]] + "\r\n"), nil
+				})
+			}
+			p := json.RawMessage(`{"version":"1.5.5","assets":[{"name":"` + asset + `","sha256":"` + sum + `"}],"server":{"id_server":"` + id + `","relay_server":"","public_key":"` + key + `"}}`)
+			var out Output
+			err := g.rd.InstallConfigured(context.Background(), p, &out)
+			switch mode {
+			case "fresh":
+				if len(options) != 3 || options["custom-rendezvous-server"] != id || options["key"] != key || options["relay-server"] != "" {
+					t.Fatalf("server settings: %v; error: %v", options, err)
+				}
+				if err == nil || !strings.Contains(err.Error(), "confirm a fresh registration on the intended ID server") {
+					t.Fatalf("matching CLI readback was treated as live verification: %v", err)
+				}
+			case "installed", "present-without-version", "wrong-hash":
+				if err == nil || len(g.installs) != 0 || len(options) != 0 {
+					t.Fatalf("did not stop before install: %v; installs: %v", err, g.installs)
+				}
+			default:
+				if err == nil || !strings.Contains(err.Error(), "server setup was not verified") || len(g.installs) != 1 {
+					t.Fatalf("partial setup claimed success: %v; installs: %v", err, g.installs)
+				}
+			}
+			if strings.Contains(out.String(), key) || (err != nil && strings.Contains(err.Error(), key)) {
+				t.Fatal("server profile leaked into command output")
+			}
+		})
+	}
+}
+
+func TestConfiguredRustDeskInstallDoesNotReportSuccessForDiskFallback(t *testing.T) {
+	t.Setenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL", "1")
+	g := newRustDeskRig(t)
+	g.installed = ""
+	g.rd.checkFresh = func() error { return nil }
+	disk := filepath.Join(t.TempDir(), "fake-options.json")
+	g.rd.setServer = func(ctx context.Context, p rustdeskServer) error {
+		// A newly launched CLI can save and reload options without a live host.
+		return applyRustDeskServer(ctx, p, func(_ context.Context, args ...string) ([]byte, error) {
+			saved := map[string]string{}
+			if raw, err := os.ReadFile(disk); err == nil {
+				if err := json.Unmarshal(raw, &saved); err != nil {
+					return nil, err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if len(args) == 3 {
+				saved[args[1]] = args[2]
+				raw, err := json.Marshal(saved)
+				if err != nil {
+					return nil, err
+				}
+				return nil, os.WriteFile(disk, raw, 0o600)
+			}
+			return []byte(saved[args[1]] + "\r\n"), nil
+		})
+	}
+	const asset = "rustdesk-1.5.5-x86_64.exe"
+	const key = "UFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFA="
+	sum := g.serve("1.5.5", asset, "EXE")
+	params := json.RawMessage(`{"version":"1.5.5","assets":[{"name":"` + asset + `","sha256":"` + sum + `"}],"server":{"id_server":"support.example.test","relay_server":"relay.example.test","public_key":"` + key + `"}}`)
+	p := &posts{}
+	r := newRunner(t, p, map[string]Spec{api.CmdRustDeskInstall: {Run: g.rd.InstallConfigured, Timeout: time.Second}})
+	ctx := context.Background()
+	r.Offer(ctx, []api.Command{{ID: "install", Type: api.CmdRustDeskInstall, Params: params}})
+	r.Drain(ctx)
+	if f := p.final("install"); f.Status != api.StatusFailed ||
+		!strings.Contains(f.Output, "CLI readback matched") ||
+		!strings.Contains(f.Error, "confirm a fresh registration on the intended ID server") ||
+		strings.Contains(f.Output+f.Error, key) {
+		t.Fatalf("disk fallback did not stay unverified: %+v", f)
+	}
+}
+
+func TestConfiguredRustDeskInstallGuardsBothRegistryViews(t *testing.T) {
+	t.Setenv("CORTENDESK_RUSTDESK_CONFIGURED_INSTALL", "1")
+	const inno = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{54E86BC2-6C85-41F3-A9EB-1A94AC9B1F93}_is1`
+	for _, tc := range []struct {
+		name, path string
+		view64     bool
+		probeError error
+		appears    bool
+	}{
+		{name: "fresh"},
+		{name: "inno-native-view", path: inno, view64: true},
+		{name: "inno-redirected-view", path: inno},
+		{name: "inno-redirected-view-unreadable", path: inno, probeError: fs.ErrPermission},
+		{name: "inno-appeared-during-download", path: inno, view64: true, appears: true},
+		{name: "native-installer-entry", path: `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustDesk`, view64: true},
+		{name: "msi-install-state", path: `SOFTWARE\RustDesk\InstallState\RustDesk`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newRustDeskRig(t)
+			g.installed = "" // Non-default path; no version, service or running process.
+			var checks, writes int
+			g.rd.checkFresh = func() error {
+				checks++
+				if rustdeskRegistryClear(func(path string, view64 bool) error {
+					if path == tc.path && view64 == tc.view64 && (!tc.appears || checks > 1) {
+						return tc.probeError // nil means the uninstall key exists; its values are not needed.
+					}
+					return fs.ErrNotExist
+				}) {
+					return nil
+				}
+				return errors.New("fresh guard blocked installation")
+			}
+			g.rd.setServer = func(context.Context, rustdeskServer) error { writes++; return nil }
+			const asset = "rustdesk-1.5.5-x86_64.exe"
+			sum := g.serve("1.5.5", asset, "EXE")
+			params := json.RawMessage(`{"version":"1.5.5","assets":[{"name":"` + asset + `","sha256":"` + sum + `"}],"server":{"id_server":"support.example.test","public_key":"UFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFA="}}`)
+			err := g.rd.InstallConfigured(context.Background(), params, &Output{})
+			if tc.path == "" {
+				if len(g.installs) != 1 || writes != 1 || checks != 2 {
+					t.Fatalf("clear registry did not allow installation: %v; checks=%d installs=%v writes=%d", err, checks, g.installs, writes)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "fresh guard blocked") || len(g.installs) != 0 || writes != 0 {
+				t.Fatalf("registry evidence did not block installation: %v; installs=%v writes=%d", err, g.installs, writes)
+			}
+		})
 	}
 }
 

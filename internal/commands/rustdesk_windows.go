@@ -13,8 +13,6 @@ import (
 	"github.com/marcpope/cortendesk-agent/internal/execx"
 )
 
-const uninstallKey = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
-
 // The MSI and the exe installer don't upgrade each other's installs, so
 // stay with whichever put RustDesk there.
 func rustdeskCandidates(version string) []string {
